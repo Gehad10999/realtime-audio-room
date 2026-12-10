@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Real-Time Audio Room</title>
+  <link rel="stylesheet" href="./css/style.css" />
+</head>
+<body>
+  <main class="container">
+    <h1>Real-Time Audio Room</h1>
+
+    <section class="card">
+      <h2>Connection</h2>
+
+      <p>Room Socket: <span id="room-status">Disconnected</span></p>
+
+      <div class="form-group">
+        <label for="username">Username</label>
+        <input id="username" type="text" placeholder="Enter your username" />
+      </div>
+
+      <div class="actions">
+        <button id="room-connect">Connect Room Socket</button>
+        <button id="room-disconnect" class="secondary">Disconnect</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Room Management</h2>
+
+      <button id="create-room">Create Room</button>
+
+      <div class="form-group">
+        <label for="room-id">Room ID</label>
+        <input id="room-id" type="text" placeholder="Enter room ID" />
+      </div>
+
+      <div class="actions">
+        <button id="join-room">Join Room</button>
+        <button id="leave-room" class="danger">Leave Room</button>
+      </div>
+
+      <p>Current Room: <span id="current-room">None</span></p>
+    </section>
+
+    <section class="card">
+      <h2>Participants</h2>
+      <ul id="participants">
+        <li>No participants yet</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>Room Chat</h2>
+
+      <div class="message-form">
+        <input
+          id="room-message"
+          type="text"
+          placeholder="Write a message..."
+        />
+        <button id="room-send">Send</button>
+      </div>
+
+      <div id="chat-messages"></div>
+    </section>
+
+    <section class="card">
+      <h2>Audio Socket</h2>
+
+      <p>Status: <span id="audio-status">Disconnected</span></p>
+
+      <div class="actions">
+        <button id="audio-connect">Connect Audio</button>
+        <button id="audio-disconnect" class="secondary">Disconnect Audio</button>
+        <button id="audio-start-recording">Start Recording</button>
+        <button id="audio-stop-recording" disabled>Stop Recording</button>
+      </div>
+
+      <div class="audio-playback">
+        <h3>Received Audio</h3>
+        <audio id="received-audio" controls></audio>
+      </div>
+
+      <button id="audio-send">Send Test Binary Chunk</button>
+    </section>
+
+    <section class="card">
+      <h2>Event Logs</h2>
+      <div id="logs"></div>
+    </section>
+  </main>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
