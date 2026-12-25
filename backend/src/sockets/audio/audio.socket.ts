@@ -1,15 +1,27 @@
-import type { WebSocket, WebSocketServer, RawData } from "ws";
+import type {
+  WebSocket,
+  WebSocketServer,
+  RawData
+} from "ws";
 
-import { rooms } from "../../rooms/room.store.js";
+import { getParticipant } from "../../rooms/room.repository.js";
 
-interface AudioMembership {
-  roomId: string;
-  userId: string;
-}
+import {
+  audioMembership,
+  removeAudioMembership,
+  type AudioMembership
+} from "../../audio/audio.store.js";
 
-const audioMembership = new Map<WebSocket, AudioMembership>();
+import {
+  publishAudioMessage,
+  subscribeAudioMessages,
+  type AudioPubSubMessage
+} from "../../audio/audio.pubsub.js";
 
-function sendEvent(socket: WebSocket, event: object) {
+function sendEvent(
+  socket: WebSocket,
+  event: object
+): void {
   if (socket.readyState !== socket.OPEN) {
     return;
   }
@@ -17,15 +29,37 @@ function sendEvent(socket: WebSocket, event: object) {
   socket.send(JSON.stringify(event));
 }
 
-function joinAudioRoom(
+function rawDataToBuffer(data: RawData): Buffer {
+  if (Buffer.isBuffer(data)) {
+    return data;
+  }
+
+  if (Array.isArray(data)) {
+    return Buffer.concat(data);
+  }
+
+  return Buffer.from(data);
+}
+
+async function isParticipantConnected(
+  membership: AudioMembership
+): Promise<boolean> {
+  const participant = await getParticipant(
+    membership.roomId,
+    membership.userId
+  );
+
+  return participant?.status === "connected";
+}
+
+async function joinAudioRoom(
   socket: WebSocket,
   roomId: string,
   userId: string
-) {
-  const room = rooms.get(roomId);
-  const participant = room?.participants.get(userId);
+): Promise<void> {
+  const participant = await getParticipant(roomId, userId);
 
-  if (!participant) {
+  if (!participant || participant.status !== "connected") {
     sendEvent(socket, {
       type: "error",
       code: "NOT_IN_ROOM",
@@ -45,7 +79,10 @@ function joinAudioRoom(
     return;
   }
 
-  audioMembership.set(socket, { roomId, userId });
+  audioMembership.set(socket, {
+    roomId,
+    userId
+  });
 
   sendEvent(socket, {
     type: "audio.room.joined",
@@ -56,53 +93,326 @@ function joinAudioRoom(
   console.log(`Audio user ${userId} joined room ${roomId}`);
 }
 
-function broadcastEvent(sender: WebSocket, event: object) {
-  const membership = audioMembership.get(sender);
+async function deliverToLocalParticipants(
+  message: AudioPubSubMessage
+): Promise<void> {
+  const recipients = [...audioMembership.entries()];
 
-  if (!membership) {
-    return;
-  }
-
-  for (const [socket, recipient] of audioMembership) {
+  for (const [socket, membership] of recipients) {
     if (
-      socket === sender ||
-      recipient.roomId !== membership.roomId ||
+      membership.roomId !== message.roomId ||
+      membership.userId === message.userId ||
       socket.readyState !== socket.OPEN
     ) {
       continue;
     }
 
-    sendEvent(socket, event);
+    const participant = await getParticipant(
+      membership.roomId,
+      membership.userId
+    );
+
+    if (participant?.status !== "connected") {
+      audioMembership.delete(socket);
+      continue;
+    }
+
+    if (message.kind === "event") {
+      sendEvent(socket, {
+        type: message.eventType,
+        userId: message.userId,
+        recordingId: message.recordingId,
+        ...(message.mimeType
+          ? { mimeType: message.mimeType }
+          : {})
+      });
+
+      continue;
+    }
+
+    if (message.kind === "chunk" && message.data) {
+      sendEvent(socket, {
+        type: "audio.chunk",
+        userId: message.userId,
+        recordingId: message.recordingId,
+        data: message.data
+      });
+    }
   }
 }
 
-function broadcastAudio(sender: WebSocket, data: RawData) {
-  const membership = audioMembership.get(sender);
+async function handleAudioPubSubMessage(
+  message: AudioPubSubMessage
+): Promise<void> {
+  await deliverToLocalParticipants(message);
+}
+
+export async function initializeAudioSocket(): Promise<void> {
+  await subscribeAudioMessages(handleAudioPubSubMessage);
+}
+
+async function publishAndDeliver(
+  message: Omit<AudioPubSubMessage, "instanceId">
+): Promise<void> {
+  // Deliver to users connected to this instance.
+  await deliverToLocalParticipants({
+    ...message,
+    instanceId: ""
+  });
+
+  // Deliver to users connected to other instances.
+  await publishAudioMessage(message);
+}
+
+async function validateSender(
+  socket: WebSocket
+): Promise<AudioMembership | null> {
+  const membership = audioMembership.get(socket);
 
   if (!membership) {
-    sendEvent(sender, {
+    sendEvent(socket, {
       type: "error",
       code: "NOT_IN_AUDIO_ROOM",
-      message: "Join an audio room before sending audio"
+      message: "Join an audio room first"
+    });
+
+    return null;
+  }
+
+  const connected = await isParticipantConnected(membership);
+
+  if (!connected) {
+    removeAudioMembership(
+      membership.roomId,
+      membership.userId
+    );
+
+    sendEvent(socket, {
+      type: "error",
+      code: "NOT_IN_ROOM",
+      message: "Your room connection is no longer active"
+    });
+
+    return null;
+  }
+
+  return membership;
+}
+
+async function handleRecordingStarted(
+  socket: WebSocket,
+  event: Record<string, unknown>
+): Promise<void> {
+  const membership = await validateSender(socket);
+
+  if (!membership) {
+    return;
+  }
+
+  const recordingId =
+    typeof event.recordingId === "string"
+      ? event.recordingId.trim()
+      : "";
+
+  const mimeType =
+    typeof event.mimeType === "string"
+      ? event.mimeType
+      : "audio/webm";
+
+  if (!recordingId) {
+    sendEvent(socket, {
+      type: "error",
+      code: "INVALID_RECORDING_ID",
+      message: "recordingId is required"
     });
 
     return;
   }
 
-  for (const [socket, recipient] of audioMembership) {
-    if (
-      socket === sender ||
-      recipient.roomId !== membership.roomId ||
-      socket.readyState !== socket.OPEN
-    ) {
-      continue;
-    }
+  if (membership.activeRecordingId) {
+    sendEvent(socket, {
+      type: "error",
+      code: "RECORDING_ALREADY_ACTIVE",
+      message: "A recording is already active"
+    });
 
-    socket.send(data, { binary: true });
+    return;
   }
+
+  membership.activeRecordingId = recordingId;
+
+  await publishAndDeliver({
+    kind: "event",
+    roomId: membership.roomId,
+    userId: membership.userId,
+    recordingId,
+    eventType: "audio.recording.started",
+    mimeType
+  });
+
+  sendEvent(socket, {
+    type: "audio.recording.accepted",
+    recordingId
+  });
+
+  console.log(
+    `Audio recording started: ${recordingId} by ${membership.userId}`
+  );
 }
 
-export function registerAudioSocket(wss: WebSocketServer) {
+async function handleRecordingEnded(
+  socket: WebSocket,
+  event: Record<string, unknown>
+): Promise<void> {
+  const membership = await validateSender(socket);
+
+  if (!membership) {
+    return;
+  }
+
+  const recordingId =
+    typeof event.recordingId === "string"
+      ? event.recordingId.trim()
+      : "";
+
+  if (
+    !recordingId ||
+    membership.activeRecordingId !== recordingId
+  ) {
+    sendEvent(socket, {
+      type: "error",
+      code: "INVALID_RECORDING",
+      message: "No matching active recording"
+    });
+
+    return;
+  }
+
+  await publishAndDeliver({
+    kind: "event",
+    roomId: membership.roomId,
+    userId: membership.userId,
+    recordingId,
+    eventType: "audio.recording.ended"
+  });
+
+  delete membership.activeRecordingId;
+
+  console.log(
+    `Audio recording ended: ${recordingId} by ${membership.userId}`
+  );
+}
+
+async function broadcastAudio(
+  socket: WebSocket,
+  rawData: RawData
+): Promise<void> {
+  const membership = await validateSender(socket);
+
+  if (!membership) {
+    return;
+  }
+
+  const recordingId = membership.activeRecordingId;
+
+  if (!recordingId) {
+    sendEvent(socket, {
+      type: "error",
+      code: "NO_ACTIVE_RECORDING",
+      message: "Start recording before sending audio chunks"
+    });
+
+    return;
+  }
+
+  const buffer = rawDataToBuffer(rawData);
+
+  if (buffer.length === 0) {
+    return;
+  }
+
+  await publishAndDeliver({
+    kind: "chunk",
+    roomId: membership.roomId,
+    userId: membership.userId,
+    recordingId,
+    data: buffer.toString("base64")
+  });
+}
+
+async function processMessage(
+  socket: WebSocket,
+  data: RawData,
+  isBinary: boolean
+): Promise<void> {
+  if (isBinary) {
+    await broadcastAudio(socket, data);
+    return;
+  }
+
+  const parsed: unknown = JSON.parse(data.toString());
+
+  if (
+    typeof parsed !== "object" ||
+    parsed === null ||
+    Array.isArray(parsed)
+  ) {
+    sendEvent(socket, {
+      type: "error",
+      code: "INVALID_MESSAGE",
+      message: "Invalid audio socket message"
+    });
+
+    return;
+  }
+
+  const event = parsed as Record<string, unknown>;
+
+  if (event.type === "audio.join") {
+    const roomId =
+      typeof event.roomId === "string"
+        ? event.roomId.trim()
+        : "";
+
+    const userId =
+      typeof event.userId === "string"
+        ? event.userId.trim()
+        : "";
+
+    if (!roomId || !userId) {
+      sendEvent(socket, {
+        type: "error",
+        code: "INVALID_JOIN_DATA",
+        message: "roomId and userId are required"
+      });
+
+      return;
+    }
+
+    await joinAudioRoom(socket, roomId, userId);
+    return;
+  }
+
+  if (event.type === "audio.recording.started") {
+    await handleRecordingStarted(socket, event);
+    return;
+  }
+
+  if (event.type === "audio.recording.ended") {
+    await handleRecordingEnded(socket, event);
+    return;
+  }
+
+  sendEvent(socket, {
+    type: "error",
+    code: "UNKNOWN_EVENT",
+    message: "Unknown audio event"
+  });
+}
+
+export function registerAudioSocket(
+  wss: WebSocketServer
+): void {
   wss.on("connection", (ws) => {
     console.log("Audio Socket: New connection");
 
@@ -111,60 +421,21 @@ export function registerAudioSocket(wss: WebSocketServer) {
       message: "Audio socket connected successfully"
     });
 
+    // Process messages sequentially to preserve chunk ordering.
+    let messageQueue = Promise.resolve();
+
     ws.on("message", (data, isBinary) => {
-      if (isBinary) {
-        broadcastAudio(ws, data);
-        return;
-      }
+      messageQueue = messageQueue
+        .then(() => processMessage(ws, data, isBinary))
+        .catch((error) => {
+          console.error("Audio Socket message failed:", error);
 
-      try {
-        const event = JSON.parse(data.toString());
-
-        if (event.type === "audio.join") {
-          joinAudioRoom(ws, event.roomId, event.userId);
-          return;
-        }
-
-        if (
-          event.type === "audio.recording.started" ||
-          event.type === "audio.recording.ended"
-        ) {
-          const membership = audioMembership.get(ws);
-
-          if (!membership) {
-            sendEvent(ws, {
-              type: "error",
-              code: "NOT_IN_AUDIO_ROOM",
-              message: "Join an audio room first"
-            });
-
-            return;
-          }
-
-          broadcastEvent(ws, {
-            type: event.type,
-            userId: membership.userId,
-            ...(event.type === "audio.recording.started" &&
-            typeof event.mimeType === "string"
-              ? { mimeType: event.mimeType }
-              : {})
+          sendEvent(ws, {
+            type: "error",
+            code: "INTERNAL_ERROR",
+            message: "Failed to process audio event"
           });
-
-          return;
-        }
-
-        sendEvent(ws, {
-          type: "error",
-          code: "UNKNOWN_EVENT",
-          message: "Unknown audio event"
         });
-      } catch {
-        sendEvent(ws, {
-          type: "error",
-          code: "INVALID_MESSAGE",
-          message: "Invalid audio socket message"
-        });
-      }
     });
 
     ws.on("close", () => {

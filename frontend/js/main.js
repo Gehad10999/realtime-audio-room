@@ -1,9 +1,10 @@
-
 import {
   connectRoomSocket,
   sendRoomEvent,
   sendRoomMessage,
-  disconnectRoomSocket
+  disconnectRoomSocket,
+  setRoomSession,
+  clearRoomSession
 } from "./websocket/room.socket.js";
 
 import {
@@ -11,19 +12,32 @@ import {
   sendAudioTestChunk,
   sendAudioChunk,
   sendAudioEvent,
-  disconnectAudioSocket
+  disconnectAudioSocket,
+  audioSocketIsConnected
 } from "./websocket/audio.socket.js";
+import {
+  BACKEND_PORT,
+  BACKEND_BASE_URL
+} from "./config/backend.config.js";
 
 let mediaRecorder = null;
 let microphoneStream = null;
 
-let receivedAudioChunks = [];
-let receivedAudioType = "audio/webm";
-let receivedAudioUrl = null;
-let isReceivingAudio = false;
+// Each incoming recording has its own independent state.
+const receivedRecordings = new Map();
+
+const audioPlaybackQueue = [];
+
+let isPlayingReceivedAudio = false;
+let activeRecordingId = null;
+
+let shouldRestoreAudio = false;
 
 const roomStatus = document.getElementById("room-status");
 const audioStatus = document.getElementById("audio-status");
+const backendTarget = document.getElementById("backend-target");
+
+backendTarget.textContent = `${BACKEND_BASE_URL} (Port ${BACKEND_PORT})`;
 
 const usernameInput = document.getElementById("username");
 const roomIdInput = document.getElementById("room-id");
@@ -34,13 +48,11 @@ const chatMessages = document.getElementById("chat-messages");
 const logs = document.getElementById("logs");
 
 const roomMessageInput = document.getElementById("room-message");
-
 const audioPlayer = document.getElementById("received-audio");
 
 let currentRoomId = null;
 let currentUserId = null;
 
-// Frontend participants state.
 let participants = [];
 
 function addLog(message) {
@@ -58,6 +70,33 @@ function getUsername() {
   return usernameInput.value.trim();
 }
 
+function saveRoomSession(roomId) {
+  if (!roomId || !currentUserId) return;
+
+  currentRoomId = roomId;
+
+  setRoomSession({
+    roomId,
+    userId: currentUserId,
+    username: getUsername()
+  });
+}
+
+function restoreAudioConnection() {
+  if (!shouldRestoreAudio || !currentRoomId || !currentUserId) {
+    return;
+  }
+
+  addLog("Restoring Audio Socket connection");
+
+  connectAudioSocket(
+    currentRoomId,
+    currentUserId,
+    handleAudioMessage,
+    (status) => updateStatus(audioStatus, status)
+  );
+}
+
 function renderParticipants() {
   participantsList.replaceChildren();
 
@@ -70,7 +109,6 @@ function renderParticipants() {
 
   participants.forEach((participant) => {
     const item = document.createElement("li");
-
     const status = participant.status ?? "connected";
 
     item.textContent =
@@ -142,20 +180,27 @@ function handleRoomMessage(rawMessage) {
       break;
 
     case "room.created":
-      currentRoomId = event.roomId;
+      saveRoomSession(event.roomId);
+
       currentRoom.textContent = currentRoomId;
       roomIdInput.value = currentRoomId;
+
       addLog(`Room created: ${currentRoomId}`);
       break;
 
     case "room.joined":
-      currentRoomId = event.roomId;
-      currentRoom.textContent = currentRoomId;
+      saveRoomSession(event.roomId);
 
-      participants = event.participants;
+      currentRoom.textContent = currentRoomId;
+      roomIdInput.value = currentRoomId;
+
+      participants = event.participants ?? [];
       renderParticipants();
 
       addLog("Successfully joined room");
+
+      // Restore Audio Socket only after Room membership is confirmed.
+      restoreAudioConnection();
       break;
 
     case "room.participant_joined": {
@@ -192,8 +237,15 @@ function handleRoomMessage(rawMessage) {
     case "room.left":
       currentRoomId = null;
       currentRoom.textContent = "None";
+
+      shouldRestoreAudio = false;
+
+      disconnectAudioSocket();
+      clearRoomSession();
+
       participants = [];
       renderParticipants();
+
       addLog("You left the room");
       break;
 
@@ -222,7 +274,14 @@ document.getElementById("room-connect").addEventListener("click", () => {
 
   connectRoomSocket(
     handleRoomMessage,
-    (status) => updateStatus(roomStatus, status)
+    (status) => {
+      updateStatus(roomStatus, status);
+
+      if (status === "disconnected") {
+        // Keep shouldRestoreAudio so it can be restored after room.joined.
+        disconnectAudioSocket();
+      }
+    }
   );
 });
 
@@ -299,16 +358,8 @@ roomMessageInput.addEventListener("keydown", (event) => {
 });
 
 // Audio Socket
-
 function handleAudioMessage(message) {
   if (typeof message !== "string") {
-    if (message instanceof ArrayBuffer && isReceivingAudio) {
-      receivedAudioChunks.push(message);
-
-      console.log("Audio chunk received:", message.byteLength, "bytes");
-      addLog(`Audio chunk received: ${message.byteLength} bytes`);
-    }
-
     return;
   }
 
@@ -330,92 +381,138 @@ function handleAudioMessage(message) {
       addLog(`Joined audio room: ${event.roomId}`);
       break;
 
-    case "audio.recording.started":
-      receivedAudioChunks = [];
-      receivedAudioType = event.mimeType || "audio/webm";
-      isReceivingAudio = true;
+    case "audio.recording.accepted":
+      addLog(
+        `Recording accepted: ${event.recordingId}`
+      );
+      break;
 
-      console.log("Recording started:", {
+    case "audio.recording.started": {
+      const recordingId = event.recordingId;
+
+      if (!recordingId) {
+        addLog("Recording started without recordingId");
+        break;
+      }
+
+      receivedRecordings.set(recordingId, {
         userId: event.userId,
-        mimeType: receivedAudioType
+        mimeType: event.mimeType || "audio/webm",
+        chunks: []
       });
 
       addLog(`${event.userId} started recording`);
+
+      console.log("Recording started:", {
+        recordingId,
+        userId: event.userId,
+        mimeType: event.mimeType
+      });
+
       break;
+    }
+
+    case "audio.chunk": {
+      const recording = receivedRecordings.get(
+        event.recordingId
+      );
+
+      if (!recording) {
+        console.warn(
+          "Received chunk for unknown recording:",
+          event.recordingId
+        );
+
+        break;
+      }
+
+      if (typeof event.data !== "string") {
+        addLog("Received an invalid audio chunk");
+        break;
+      }
+
+      // Decode Base64 into binary audio data.
+      const binaryString = atob(event.data);
+
+      const bytes = new Uint8Array(binaryString.length);
+
+      for (let i = 0; i < binaryString.length; i++) {
+        bytes[i] = binaryString.charCodeAt(i);
+      }
+
+      recording.chunks.push(bytes);
+
+      console.log("Audio chunk received:", {
+        recordingId: event.recordingId,
+        userId: recording.userId,
+        size: bytes.byteLength
+      });
+
+      break;
+    }
 
     case "audio.recording.ended": {
-      isReceivingAudio = false;
+      const recording = receivedRecordings.get(
+        event.recordingId
+      );
 
-      addLog(`${event.userId} finished recording`);
+      if (!recording) {
+        addLog(
+          `Recording state not found: ${event.recordingId}`
+        );
 
-      // Check received chunks before creating the audio Blob.
-      console.log("Received chunks count:", receivedAudioChunks.length);
+        break;
+      }
 
-      const totalSize = receivedAudioChunks.reduce(
+      receivedRecordings.delete(event.recordingId);
+
+      const totalSize = recording.chunks.reduce(
         (total, chunk) => total + chunk.byteLength,
         0
       );
 
-      console.log("Total received audio size:", totalSize);
-      console.log("Received audio MIME type:", receivedAudioType);
+      if (!recording.chunks.length) {
+        addLog(
+          `${recording.userId} finished recording, but no chunks were received`
+        );
 
-      if (!receivedAudioChunks.length) {
-        addLog("No audio chunks received");
         break;
       }
 
-      const audioBlob = new Blob(receivedAudioChunks, {
-        type: receivedAudioType
+      const audioBlob = new Blob(recording.chunks, {
+        type: recording.mimeType
       });
 
-      console.log("Audio Blob:", {
-        size: audioBlob.size,
-        type: audioBlob.type
+      console.log("Received audio:", {
+        recordingId: event.recordingId,
+        userId: recording.userId,
+        chunks: recording.chunks.length,
+        size: totalSize,
+        mimeType: recording.mimeType
       });
 
-      if (receivedAudioUrl) {
-        URL.revokeObjectURL(receivedAudioUrl);
-      }
+      const audioUrl = URL.createObjectURL(audioBlob);
 
-      receivedAudioUrl = URL.createObjectURL(audioBlob);
-
-      // Listen for audio loading and playback errors.
-      audioPlayer.onloadedmetadata = () => {
-        console.log("Audio duration:", audioPlayer.duration);
-
-        addLog(
-          `Audio metadata loaded. Duration: ${audioPlayer.duration} seconds`
-        );
-      };
-
-      audioPlayer.onerror = () => {
-        console.error("Audio playback error:", audioPlayer.error);
-
-        addLog(
-          `Audio playback error: ${audioPlayer.error?.message || "Unknown error"}`
-        );
-      };
-
-      audioPlayer.oncanplay = () => {
-        console.log("Audio is ready to play");
-      };
-
-      audioPlayer.src = receivedAudioUrl;
-      audioPlayer.load();
-
-      audioPlayer.play().catch((error) => {
-        console.warn("Automatic playback was blocked:", error);
-        addLog("Press Play to listen to the received audio");
+      audioPlaybackQueue.push({
+        userId: recording.userId,
+        recordingId: event.recordingId,
+        audioUrl,
+        size: audioBlob.size
       });
 
-      addLog(`Received audio ready: ${audioBlob.size} bytes`);
+      addLog(
+        `${recording.userId} finished recording (${audioBlob.size} bytes)`
+      );
 
-      receivedAudioChunks = [];
+      playNextReceivedAudio();
+
       break;
     }
 
     case "error":
-      addLog(`Audio error: ${event.code} - ${event.message}`);
+      addLog(
+        `Audio error: ${event.code} - ${event.message}`
+      );
       break;
 
     default:
@@ -423,11 +520,66 @@ function handleAudioMessage(message) {
   }
 }
 
+function playNextReceivedAudio() {
+  if (isPlayingReceivedAudio) {
+    return;
+  }
+
+  const nextAudio = audioPlaybackQueue.shift();
+
+  if (!nextAudio) {
+    return;
+  }
+
+  isPlayingReceivedAudio = true;
+
+  audioPlayer.onended = () => {
+    URL.revokeObjectURL(nextAudio.audioUrl);
+
+    isPlayingReceivedAudio = false;
+
+    playNextReceivedAudio();
+  };
+
+  audioPlayer.onerror = () => {
+    addLog(
+      `Audio playback failed for ${nextAudio.userId}`
+    );
+
+    URL.revokeObjectURL(nextAudio.audioUrl);
+
+    isPlayingReceivedAudio = false;
+
+    playNextReceivedAudio();
+  };
+
+  audioPlayer.src = nextAudio.audioUrl;
+
+  audioPlayer.load();
+
+  audioPlayer.play().then(() => {
+    addLog(
+      `Playing audio from ${nextAudio.userId}`
+    );
+  }).catch((error) => {
+    console.warn("Automatic playback was blocked:", error);
+
+    addLog(
+      "Automatic playback was blocked. Press Play to listen."
+    );
+
+    // Keep the URL alive so the user can press Play manually.
+    isPlayingReceivedAudio = false;
+  });
+}
+
 document.getElementById("audio-connect").addEventListener("click", () => {
   if (!currentRoomId || !currentUserId) {
     addLog("Join a room before connecting the Audio Socket");
     return;
   }
+
+  shouldRestoreAudio = true;
 
   connectAudioSocket(
     currentRoomId,
@@ -438,7 +590,13 @@ document.getElementById("audio-connect").addEventListener("click", () => {
 });
 
 document.getElementById("audio-disconnect").addEventListener("click", () => {
+  shouldRestoreAudio = false;
+
   disconnectAudioSocket();
+
+  updateStatus(audioStatus, "disconnected");
+
+  addLog("Audio Socket disconnected manually");
 });
 
 document.getElementById("audio-send").addEventListener("click", () => {
@@ -459,96 +617,156 @@ const stopRecordingButton = document.getElementById(
   "audio-stop-recording"
 );
 
-startRecordingButton.addEventListener("click", async () => {
-  if (mediaRecorder && mediaRecorder.state !== "inactive") {
-    addLog("Recording is already active");
-    return;
-  }
-
-  if (!audioPlayer) {
-    addLog("Received audio player was not found");
-    return;
-  }
-
-  try {
-    if (!navigator.mediaDevices?.getUserMedia) {
-      addLog("Microphone access is not supported in this browser");
+startRecordingButton.addEventListener(
+  "click",
+  async () => {
+    if (
+      mediaRecorder &&
+      mediaRecorder.state !== "inactive"
+    ) {
+      addLog("Recording is already active");
       return;
     }
 
-    microphoneStream = await navigator.mediaDevices.getUserMedia({
-      audio: true
-    });
+    if (!audioPlayer) {
+      addLog("Received audio player was not found");
+      return;
+    }
 
-    mediaRecorder = new MediaRecorder(microphoneStream);
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) {
+        addLog(
+          "Microphone access is not supported in this browser"
+        );
 
-    mediaRecorder.addEventListener("dataavailable", (event) => {
-      if (event.data.size === 0) return;
-
-      const sent = sendAudioChunk(event.data);
-
-      if (sent) {
-        console.log("Audio chunk sent:", {
-          size: event.data.size,
-          type: event.data.type
-        });
-      } else {
-        addLog("Failed to send an audio chunk");
+        return;
       }
-    });
 
-    const started = sendAudioEvent({
-      type: "audio.recording.started",
-      mimeType: mediaRecorder.mimeType || "audio/webm"
-    });
+      if (
+        !window.MediaRecorder ||
+        !MediaRecorder.isTypeSupported("audio/webm")
+      ) {
+        addLog(
+          "This browser does not support audio/webm recording"
+        );
 
-    if (!started) {
-      addLog("Connect the Audio Socket before recording");
+        return;
+      }
 
-      microphoneStream.getTracks().forEach((track) => {
-        track.stop();
+      if (!audioSocketIsConnected()) {
+        addLog(
+          "Connect the Audio Socket before recording"
+        );
+
+        return;
+      }
+
+      microphoneStream =
+        await navigator.mediaDevices.getUserMedia({
+          audio: true
+        });
+
+      const recorder = new MediaRecorder(
+        microphoneStream,
+        {
+          mimeType: "audio/webm"
+        }
+      );
+
+      mediaRecorder = recorder;
+
+      const recordingId = crypto.randomUUID();
+
+      activeRecordingId = recordingId;
+
+      recorder.addEventListener(
+        "dataavailable",
+        (event) => {
+          if (event.data.size === 0) {
+            return;
+          }
+
+          const sent = sendAudioChunk(event.data);
+
+          if (sent) {
+            console.log("Audio chunk sent:", {
+              recordingId,
+              size: event.data.size,
+              type: event.data.type
+            });
+          } else {
+            addLog("Failed to send an audio chunk");
+          }
+        }
+      );
+
+      const started = sendAudioEvent({
+        type: "audio.recording.started",
+        recordingId,
+        mimeType: recorder.mimeType || "audio/webm"
       });
+
+      if (!started) {
+        addLog("Failed to start audio recording");
+
+        microphoneStream
+          .getTracks()
+          .forEach((track) => track.stop());
+
+        microphoneStream = null;
+        mediaRecorder = null;
+        activeRecordingId = null;
+
+        return;
+      }
+
+      recorder.addEventListener("stop", () => {
+        sendAudioEvent({
+          type: "audio.recording.ended",
+          recordingId
+        });
+
+        microphoneStream
+          ?.getTracks()
+          .forEach((track) => track.stop());
+
+        microphoneStream = null;
+        mediaRecorder = null;
+        activeRecordingId = null;
+
+        startRecordingButton.disabled = false;
+        stopRecordingButton.disabled = true;
+
+        addLog("Recording stopped");
+      });
+
+      recorder.start(250);
+
+      startRecordingButton.disabled = true;
+      stopRecordingButton.disabled = false;
+
+      addLog(
+        `Recording started: ${recordingId}`
+      );
+
+    } catch (error) {
+      console.error("Recording error:", error);
+
+      addLog(`Recording error: ${error.message}`);
+
+      microphoneStream
+        ?.getTracks()
+        .forEach((track) => track.stop());
 
       microphoneStream = null;
       mediaRecorder = null;
-      return;
+      activeRecordingId = null;
+
+      startRecordingButton.disabled = false;
+      stopRecordingButton.disabled = true;
     }
-
-    mediaRecorder.addEventListener("stop", () => {
-      sendAudioEvent({
-        type: "audio.recording.ended"
-      });
-
-      microphoneStream?.getTracks().forEach((track) => {
-        track.stop();
-      });
-
-      microphoneStream = null;
-      mediaRecorder = null;
-    });
-
-    mediaRecorder.start(250);
-
-    startRecordingButton.disabled = true;
-    stopRecordingButton.disabled = false;
-
-    addLog("Recording started");
-  } catch (error) {
-    console.error("Recording error:", error);
-
-    addLog(`Recording error: ${error.message}`);
-
-    microphoneStream?.getTracks().forEach((track) => {
-      track.stop();
-    });
-
-    microphoneStream = null;
-    mediaRecorder = null;
-
-    startRecordingButton.disabled = false;
-    stopRecordingButton.disabled = true;
   }
-});
+);
 
 stopRecordingButton.addEventListener("click", () => {
   if (!mediaRecorder || mediaRecorder.state === "inactive") {

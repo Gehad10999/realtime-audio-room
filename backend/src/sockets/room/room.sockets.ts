@@ -11,8 +11,8 @@ function sendError(
   socket: WebSocket,
   code: string,
   message: string
-) {
-  if (socket.readyState !== 1) {
+): void {
+  if (socket.readyState !== socket.OPEN) {
     return;
   }
 
@@ -25,9 +25,7 @@ function sendError(
   );
 }
 
-function getString(
-  value: unknown
-): string | null {
+function getString(value: unknown): string | null {
   if (typeof value !== "string") {
     return null;
   }
@@ -37,7 +35,7 @@ function getString(
   return trimmed.length > 0 ? trimmed : null;
 }
 
-export function registerRoomSocket(wss: WebSocketServer) {
+export function registerRoomSocket(wss: WebSocketServer): void {
   wss.on("connection", (ws) => {
     console.log("Room Socket: New connection");
 
@@ -48,7 +46,7 @@ export function registerRoomSocket(wss: WebSocketServer) {
       })
     );
 
-    ws.on("message", (data, isBinary) => {
+    ws.on("message", async (data, isBinary) => {
       if (isBinary) {
         sendError(
           ws,
@@ -86,83 +84,100 @@ export function registerRoomSocket(wss: WebSocketServer) {
 
       console.log("Room Socket received:", JSON.stringify(message));
 
-      switch (type) {
-        case "create_room": {
-          const userId = getString(message.userId);
-          const username = getString(message.username);
+      try {
+        switch (type) {
+          case "create_room": {
+            const userId = getString(message.userId);
+            const username = getString(message.username);
 
-          if (!userId || !username) {
-            sendError(
-              ws,
-              "INVALID_USER_DATA",
-              "userId and username are required"
-            );
-            return;
+            if (!userId || !username) {
+              sendError(
+                ws,
+                "INVALID_USER_DATA",
+                "userId and username are required"
+              );
+              return;
+            }
+
+            await createRoom(ws, userId, username);
+            break;
           }
 
-          createRoom(ws, userId, username);
-          break;
-        }
+          case "join_room": {
+            const roomId = getString(message.roomId);
+            const userId = getString(message.userId);
+            const username = getString(message.username);
 
-        case "join_room": {
-          const roomId = getString(message.roomId);
-          const userId = getString(message.userId);
-          const username = getString(message.username);
+            if (!roomId || !userId || !username) {
+              sendError(
+                ws,
+                "INVALID_JOIN_DATA",
+                "roomId, userId and username are required"
+              );
+              return;
+            }
 
-          if (!roomId || !userId || !username) {
-            sendError(
-              ws,
-              "INVALID_JOIN_DATA",
-              "roomId, userId and username are required"
-            );
-            return;
+            await joinRoom(ws, roomId, userId, username);
+            break;
           }
 
-          joinRoom(ws, roomId, userId, username);
-          break;
-        }
+          case "leave_room": {
+            await leaveRoom(ws);
 
-        case "leave_room": {
-          leaveRoom(ws);
+            if (ws.readyState === ws.OPEN) {
+              ws.send(
+                JSON.stringify({
+                  type: "room.left"
+                })
+              );
+            }
 
-          ws.send(
-            JSON.stringify({
-              type: "room.left"
-            })
-          );
-          break;
-        }
-
-        case "room.message": {
-          const text = getString(message.message);
-
-          if (!text) {
-            sendError(
-              ws,
-              "INVALID_MESSAGE",
-              "Message text is required"
-            );
-            return;
+            break;
           }
 
-          sendRoomMessage(ws, text);
-          break;
-        }
+          case "room.message": {
+            const text = getString(message.message);
 
-        default: {
-          sendError(
-            ws,
-            "UNKNOWN_EVENT",
-            `Unknown event type: ${type}`
-          );
+            if (!text) {
+              sendError(
+                ws,
+                "INVALID_MESSAGE",
+                "Message text is required"
+              );
+              return;
+            }
+
+            await sendRoomMessage(ws, text);
+            break;
+          }
+
+          default: {
+            sendError(
+              ws,
+              "UNKNOWN_EVENT",
+              `Unknown event type: ${type}`
+            );
+          }
         }
+      } catch (error) {
+        console.error(`Room Socket ${type} failed:`, error);
+
+        sendError(
+          ws,
+          "INTERNAL_ERROR",
+          "Failed to process room event"
+        );
       }
     });
 
-    ws.on("close", () => {
+    ws.on("close", (code, reason) => {
       console.log("Room Socket: Connection closed");
+      console.log("Close code:", code);
+      console.log("Close reason:", reason.toString());
 
-      handleUnexpectedDisconnect(ws);
+      void handleUnexpectedDisconnect(ws).catch((error) => {
+        console.error("Failed to handle room disconnect:", error);
+      });
     });
 
     ws.on("error", (error) => {

@@ -1,11 +1,8 @@
-import type { WebSocket } from "ws";
-
 export type ParticipantStatus = "connected" | "disconnected";
 
-export interface RoomParticipant {
+export interface StoredParticipant {
   userId: string;
   username: string;
-  socket: WebSocket | null;
   status: ParticipantStatus;
   joinedAt: string;
   disconnectedAt?: string;
@@ -13,7 +10,7 @@ export interface RoomParticipant {
 
 export interface Room {
   id: string;
-  participants: Map<string, RoomParticipant>;
+  participants: Map<string, StoredParticipant>;
   createdAt: string;
 }
 

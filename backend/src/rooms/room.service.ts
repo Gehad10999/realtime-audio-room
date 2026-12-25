@@ -1,16 +1,32 @@
 import { randomUUID } from "node:crypto";
-import { WebSocket } from "ws";
-
-import { rooms, socketMembership, reconnectionTimers } from "./room.store.js";
-import type { Room, RoomParticipant } from "./room.types.js";
+import type { WebSocket } from "ws";
+import {
+  localConnections,
+  socketMembership,
+  reconnectionTimers,
+  addLocalConnection,
+  removeLocalConnection
+} from "./room.store.js";
+import type { StoredParticipant } from "./room.types.js";
+import type { RoomEventMessage } from "../redis/redis.pubsub.js";
+import {
+  createRoom as createRoomInRedis,
+  getRoom,
+  joinParticipant,
+  updateParticipant,
+  removeParticipant,
+  removeDisconnectedParticipant
+} from "./room.repository.js";
+import { publishRoomEvent } from "../redis/redis.pubsub.js";
+import { closeAudioConnections } from "../audio/audio.store.js";
 
 const RECONNECTION_GRACE_PERIOD = 30_000;
 
 function getParticipantKey(roomId: string, userId: string): string {
   return `${roomId}:${userId}`;
-} 
+}
 
-function sendEvent(socket: WebSocket, event: object) {
+function sendEvent(socket: WebSocket, event: object): void {
   if (socket.readyState !== socket.OPEN) {
     return;
   }
@@ -18,7 +34,11 @@ function sendEvent(socket: WebSocket, event: object) {
   socket.send(JSON.stringify(event));
 }
 
-function getParticipants(room: Room) {
+function getParticipants(room: Awaited<ReturnType<typeof getRoom>>) {
+  if (!room) {
+    return [];
+  }
+
   return Array.from(room.participants.values()).map((participant) => ({
     userId: participant.userId,
     username: participant.username,
@@ -27,15 +47,35 @@ function getParticipants(room: Room) {
   }));
 }
 
-export function logRoomsState(): void {
-  console.log("\n========== ROOMS STATE ==========");
+export function broadcastRoomEventLocally(
+  message: RoomEventMessage
+): void {
+  const connections = localConnections.get(message.roomId);
 
-  if (rooms.size === 0) {
-    console.log("No active rooms");
+  if (!connections) {
     return;
   }
 
-  for (const [roomId, room] of rooms) {
+  for (const [userId, socket] of connections) {
+    if (userId === message.excludedUserId) {
+      continue;
+    }
+
+    sendEvent(socket, message.event);
+  }
+}
+
+export async function logRoomsState(): Promise<void> {
+  console.log("\n========== ROOMS STATE ==========");
+
+  // This logger only knows about connections on this instance.
+  for (const [roomId, connections] of localConnections) {
+    const room = await getRoom(roomId);
+
+    if (!room) {
+      continue;
+    }
+
     console.log(`\nRoom ID: ${roomId}`);
     console.log(`Participants count: ${room.participants.size}`);
 
@@ -44,7 +84,7 @@ export function logRoomsState(): void {
         userId,
         username: participant.username,
         status: participant.status,
-        socketConnected: participant.socket !== null
+        socketConnected: connections.has(userId)
       });
     }
   }
@@ -52,64 +92,95 @@ export function logRoomsState(): void {
   console.log("\n=================================\n");
 }
 
-function broadcastToRoom(
-  room: Room,
-  event: object,
-  excludedSocket?: WebSocket
-) {
-  for (const participant of room.participants.values()) {
-    if (
-      !participant.socket ||
-      participant.socket === excludedSocket
-    ) {
-      continue;
-    }
-
-    sendEvent(participant.socket, event);
-  }
-}
-
-export function createRoom(
+export async function createRoom(
   socket: WebSocket,
   userId: string,
   username: string
-) {
+): Promise<void> {
   if (socketMembership.has(socket)) {
     sendEvent(socket, {
       type: "error",
       code: "ALREADY_IN_ROOM",
       message: "Leave your current room before creating another one"
     });
-
     return;
   }
+
   const roomId = randomUUID();
 
-  const room: Room = {
-    id: roomId,
-    participants: new Map(),
-    createdAt: new Date().toISOString()
+  const participant: StoredParticipant = {
+    userId,
+    username,
+    status: "connected",
+    joinedAt: new Date().toISOString()
   };
 
-  rooms.set(roomId, room);
+  await createRoomInRedis(roomId, participant);
 
-  joinRoom(socket, roomId, userId, username);
+  socketMembership.set(socket, { roomId, userId });
+  addLocalConnection(roomId, userId, socket);
+
+  const room = await getRoom(roomId);
+
+  sendEvent(socket, {
+    type: "room.joined",
+    roomId,
+    participants: getParticipants(room)
+  });
 
   sendEvent(socket, {
     type: "room.created",
     roomId
   });
+
+  await logRoomsState();
 }
 
-
-function reconnectParticipant(
+export async function joinRoom(
   socket: WebSocket,
-  room: Room,
-  participant: RoomParticipant
-): void {
-  const timerKey = getParticipantKey(room.id, participant.userId);
+  roomId: string,
+  userId: string,
+  username: string
+): Promise<void> {
+  if (socketMembership.has(socket)) {
+    sendEvent(socket, {
+      type: "error",
+      code: "ALREADY_IN_ROOM",
+      message: "Leave your current room before joining another one"
+    });
+    return;
+  }
 
-  // Cancel the pending removal timer.
+  const participant: StoredParticipant = {
+    userId,
+    username,
+    status: "connected",
+    joinedAt: new Date().toISOString()
+  };
+
+  const result = await joinParticipant(roomId, participant);
+
+  if (result === "room_not_found") {
+    sendEvent(socket, {
+      type: "error",
+      code: "ROOM_NOT_FOUND",
+      message: "Room does not exist"
+    });
+    return;
+  }
+
+  if (result === "already_connected") {
+    sendEvent(socket, {
+      type: "error",
+      code: "USER_ALREADY_IN_ROOM",
+      message: "User is already in this room"
+    });
+    return;
+  }
+
+  const timerKey = getParticipantKey(roomId, userId);
+
+  // Cancel the pending removal timer after a successful reconnect.
   const timer = reconnectionTimers.get(timerKey);
 
   if (timer) {
@@ -117,117 +188,52 @@ function reconnectParticipant(
     reconnectionTimers.delete(timerKey);
   }
 
-  // Attach the new socket to the existing participant.
-  participant.socket = socket;
-  participant.status = "connected";
-  delete participant.disconnectedAt;
+  socketMembership.set(socket, { roomId, userId });
+  addLocalConnection(roomId, userId, socket);
 
-  // Associate the new socket with the existing membership.
-  socketMembership.set(socket, {
-    roomId: room.id,
-    userId: participant.userId
-  });
-
-  // Send the current room state to the reconnected user.
-  sendEvent(socket, {
-    type: "room.joined",
-    roomId: room.id,
-    participants: getParticipants(room)
-  });
-
-  // Notify the other participants.
-  broadcastToRoom(
-    room,
-    {
-      type: "room.participant_reconnected",
-      userId: participant.userId,
-      username: participant.username
-    },
-    socket
-  );
-}
-
-export function joinRoom(
-  socket: WebSocket,
-  roomId: string,
-  userId: string,
-  username: string
-) {
-  const room = rooms.get(roomId);
+  const room = await getRoom(roomId);
 
   if (!room) {
-    sendEvent(socket, {
-      type: "error",
-      code: "ROOM_NOT_FOUND",
-      message: "Room does not exist"
-    });
-
+    socketMembership.delete(socket);
+    removeLocalConnection(roomId, userId);
     return;
   }
-
-  if (socketMembership.has(socket)) {
-    sendEvent(socket, {
-      type: "error",
-      code: "ALREADY_IN_ROOM",
-      message: "Leave your current room before joining another one"
-    });
-
-    return;
-  }
-
-  const existingParticipant = room.participants.get(userId);
-
-  if (existingParticipant) {
-    if (existingParticipant.status === "disconnected") {
-      reconnectParticipant(socket, room, existingParticipant);
-      return;
-    }
-
-    sendEvent(socket, {
-      type: "error",
-      code: "USER_ALREADY_IN_ROOM",
-      message: "User is already in this room"
-    } );
-    return;
-  }
-
-  const participant: RoomParticipant = {
-    userId,
-    username,
-    socket,
-    status: "connected",
-    joinedAt: new Date().toISOString()
-  };
-
-  room.participants.set(userId, participant);
-
-  socketMembership.set(socket, {
-    roomId,
-    userId
-  });
 
   sendEvent(socket, {
     type: "room.joined",
     roomId,
     participants: getParticipants(room)
   });
-  logRoomsState();
 
-  broadcastToRoom(
-    room,
-    {
-      type: "room.participant_joined",
-      participant: {
+  if (result === "joined") {
+    await publishRoomEvent(
+      roomId,
+      {
+        type: "room.participant_joined",
+        participant: {
+          userId,
+          username,
+          joinedAt: room.participants.get(userId)?.joinedAt
+        }
+      },
+      userId
+    );
+  } else {
+    await publishRoomEvent(
+      roomId,
+      {
+        type: "room.participant_reconnected",
         userId,
-        username,
-        joinedAt: participant.joinedAt
-      }
-    },
-    socket
-  );
+        username: room.participants.get(userId)?.username ?? username
+      },
+      userId
+    );
+  }
+
+  await logRoomsState();
 }
 
-export function leaveRoom(socket: WebSocket) {
+export async function leaveRoom(socket: WebSocket): Promise<void> {
   const membership = socketMembership.get(socket);
 
   if (!membership) {
@@ -236,37 +242,33 @@ export function leaveRoom(socket: WebSocket) {
 
   const { roomId, userId } = membership;
 
-  const room = rooms.get(roomId);
-
   socketMembership.delete(socket);
+  removeLocalConnection(roomId, userId);
 
-  if (!room) {
-    return;
+  const timerKey = getParticipantKey(roomId, userId);
+  const timer = reconnectionTimers.get(timerKey);
+
+  if (timer) {
+    clearTimeout(timer);
+    reconnectionTimers.delete(timerKey);
   }
 
-  const participant = room.participants.get(userId);
+  closeAudioConnections(roomId, userId);
 
-  if (!participant || participant.socket !== socket) {
-    return;
-  }
+  await removeParticipant(roomId, userId);
 
-  room.participants.delete(userId);
-  logRoomsState();
-
-  broadcastToRoom(room, {
+  await publishRoomEvent(roomId, {
     type: "room.participant_left",
     userId
   });
 
-  if (room.participants.size === 0) {
-    rooms.delete(roomId);
-  }
+  await logRoomsState();
 }
 
-export function sendRoomMessage(
+export async function sendRoomMessage(
   socket: WebSocket,
   message: string
-) {
+): Promise<void> {
   const membership = socketMembership.get(socket);
 
   if (!membership) {
@@ -275,17 +277,16 @@ export function sendRoomMessage(
       code: "NOT_IN_ROOM",
       message: "Join a room before sending messages"
     });
-
     return;
   }
 
-  const room = rooms.get(membership.roomId);
+  const room = await getRoom(membership.roomId);
 
   if (!room) {
     return;
   }
 
-  broadcastToRoom(room, {
+  await publishRoomEvent(membership.roomId, {
     type: "room.message",
     userId: membership.userId,
     message,
@@ -293,8 +294,9 @@ export function sendRoomMessage(
   });
 }
 
-
-export function handleUnexpectedDisconnect(socket: WebSocket): void {
+export async function handleUnexpectedDisconnect(
+  socket: WebSocket
+): Promise<void> {
   const membership = socketMembership.get(socket);
 
   if (!membership) {
@@ -303,80 +305,71 @@ export function handleUnexpectedDisconnect(socket: WebSocket): void {
 
   const { roomId, userId } = membership;
 
+  // Ignore stale socket close events after a newer socket has reconnected.
+  const currentSocket = localConnections.get(roomId)?.get(userId);
+
+  if (currentSocket !== socket) {
+    socketMembership.delete(socket);
+    return;
+  }
+
   socketMembership.delete(socket);
+  removeLocalConnection(roomId, userId);
 
-  const room = rooms.get(roomId);
+  const participant = await getRoom(roomId).then(
+    (room) => room?.participants.get(userId)
+  );
 
-  if (!room) {
+  if (!participant) {
     return;
   }
 
-  const participant = room.participants.get(userId);
+  closeAudioConnections(roomId, userId);
 
-  if (!participant || participant.socket !== socket) {
-    return;
-  }
+  const disconnectedParticipant: StoredParticipant = {
+    ...participant,
+    status: "disconnected",
+    disconnectedAt: new Date().toISOString()
+  };
 
-  const timerKey = getParticipantKey(roomId, userId);
+  await updateParticipant(roomId, disconnectedParticipant);
 
-  // Clear any previous removal timer.
-  const previousTimer = reconnectionTimers.get(timerKey);
-
-  if (previousTimer) {
-    clearTimeout(previousTimer);
-    reconnectionTimers.delete(timerKey);
-  }
-
-  // Mark the participant as disconnected.
-  participant.socket = null;
-  participant.status = "disconnected";
-  participant.disconnectedAt = new Date().toISOString();
-
-  broadcastToRoom(room, {
+  await publishRoomEvent(roomId, {
     type: "room.participant_disconnected",
     userId,
     username: participant.username
   });
 
-  // Start a new reconnection grace period.
-  const timer = setTimeout(() => {
-    // Ignore this callback if a newer timer replaced it.
+  const timerKey = getParticipantKey(roomId, userId);
+
+  const previousTimer = reconnectionTimers.get(timerKey);
+
+  if (previousTimer) {
+    clearTimeout(previousTimer);
+  }
+
+  const timer = setTimeout(async () => {
     if (reconnectionTimers.get(timerKey) !== timer) {
       return;
     }
 
     reconnectionTimers.delete(timerKey);
 
-    const currentRoom = rooms.get(roomId);
+    const removed = await removeDisconnectedParticipant(roomId, userId);
 
-    if (!currentRoom) {
+    if (!removed) {
       return;
     }
 
-    const currentParticipant = currentRoom.participants.get(userId);
-
-    // Remove only participants who are still disconnected.
-    if (
-      !currentParticipant ||
-      currentParticipant.status !== "disconnected" ||
-      currentParticipant.socket !== null
-    ) {
-      return;
-    }
-
-    currentRoom.participants.delete(userId);
-
-    broadcastToRoom(currentRoom, {
+    await publishRoomEvent(roomId, {
       type: "room.participant_left",
       userId
     });
 
-    // Remove empty rooms.
-    if (currentRoom.participants.size === 0) {
-      rooms.delete(roomId);
-    }
+    await logRoomsState();
   }, RECONNECTION_GRACE_PERIOD);
 
   reconnectionTimers.set(timerKey, timer);
-  logRoomsState();
+
+  await logRoomsState();
 }
