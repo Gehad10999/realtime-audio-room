@@ -93,7 +93,7 @@ async function startServer(): Promise<void> {
     await initializeAudioSocket();
 
     // Start accepting HTTP and WebSocket connections.
-    server.listen(PORT, () => {
+    server.listen(PORT, "0.0.0.0", () => {
       console.log(`HTTP Server running on port ${PORT}`);
       console.log(`Room WebSocket: ws://localhost:${PORT}/ws/room`);
       console.log(`Audio WebSocket: ws://localhost:${PORT}/ws/audio`);

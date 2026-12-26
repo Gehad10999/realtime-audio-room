@@ -1,0 +1,20 @@
+aws_region  = "us-east-1"
+aws_profile = "flexi-test"
+
+project_name = "realtime-audio-room"
+environment  = "test"
+
+vpc_id = "vpc-070deebce9dbf1d1c"
+
+public_subnet_ids = [
+  "subnet-031ff1c7d54d6beb9",
+  "subnet-0230fceecc68a6a29"
+]
+
+container_port = 8000
+desired_count  = 2
+
+ecr_image_tag = "latest"
+
+redis_node_type = "cache.t3.micro"
+redis_port      = 6379

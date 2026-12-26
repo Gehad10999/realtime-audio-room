@@ -1,31 +1,35 @@
-
 const params = new URLSearchParams(window.location.search);
 
-const DEFAULT_BACKEND_PORT = 8000;
+const backendTarget = params.get("backend") ?? "8000";
+const requestedHost = params.get("host");
 
-const requestedPort = Number(
-  params.get("backend") ?? DEFAULT_BACKEND_PORT
-);
+const isAws = backendTarget === "aws";
+const isDirectTask = Boolean(requestedHost);
+
+const requestedPort = Number(backendTarget);
 
 const backendPort =
   Number.isInteger(requestedPort) &&
   requestedPort >= 1 &&
   requestedPort <= 65535
     ? requestedPort
-    : DEFAULT_BACKEND_PORT;
+    : 8000;
 
-const backendHost = window.location.hostname || "localhost";
+const backendHost = isDirectTask
+  ? requestedHost
+  : isAws
+    ? "realtime-audio-room-test-alb-144434455.us-east-1.elb.amazonaws.com"
+    : window.location.hostname || "localhost";
 
 const websocketProtocol =
   window.location.protocol === "https:" ? "wss" : "ws";
 
 export const BACKEND_BASE_URL =
-  `${websocketProtocol}://${backendHost}:${backendPort}`;
+  isAws
+    ? `${websocketProtocol}://${backendHost}`
+    : `${websocketProtocol}://${backendHost}:${isDirectTask ? 8000 : backendPort}`;
 
-export const ROOM_SOCKET_URL =
-  `${BACKEND_BASE_URL}/ws/room`;
+export const ROOM_SOCKET_URL = `${BACKEND_BASE_URL}/ws/room`;
+export const AUDIO_SOCKET_URL = `${BACKEND_BASE_URL}/ws/audio`;
 
-export const AUDIO_SOCKET_URL =
-  `${BACKEND_BASE_URL}/ws/audio`;
-
-export const BACKEND_PORT = backendPort;
+export const BACKEND_PORT = isDirectTask ? 8000 : backendPort;
